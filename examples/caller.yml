@@ -1,0 +1,35 @@
+# Copy to .github/workflows/update-modules.yml in your pipeline and adjust.
+name: Update nf-core modules
+
+on:
+  schedule:
+    - cron: "0 17 * * 2,5" # Tuesdays and Fridays 17:00 UTC
+  workflow_dispatch:
+    inputs:
+      only-tool:
+        description: "Only update this tool group (e.g. csvtk)"
+        type: string
+        default: ""
+      max-prs:
+        description: "Maximum number of PRs to open or refresh"
+        type: number
+        default: 50
+
+jobs:
+  update:
+    # Don't run the schedule in forks
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'OWNER/PIPELINE'
+    uses: genomic-medicine-sweden/nf-module-updater/.github/workflows/update-modules.yml@v1
+    with:
+      base: dev
+      max-prs: ${{ inputs.max-prs || 50 }}
+      only-tool: ${{ inputs.only-tool }}
+      # changelog: false               # if your CHANGELOG.md has no unreleased section
+      # bot-name: my-pipeline-updater   # keep stable: the bot only refreshes its own PRs
+      # bot-email: my-pipeline-updater@users.noreply.github.com
+    secrets:
+      # A GitHub App installed on the repo with Contents and Pull requests write access...
+      app-id: ${{ secrets.MODULE_UPDATER_APP_ID }}
+      app-private-key: ${{ secrets.MODULE_UPDATER_APP_PRIVATE_KEY }}
+      # ...or a fine-grained token with the same access:
+      # token: ${{ secrets.MODULE_UPDATER_TOKEN }}

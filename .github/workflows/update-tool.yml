@@ -1,0 +1,428 @@
+name: Update one tool
+# Called by update-modules.yml once per tool group:
+#   update    -> nf-core modules update, container configs, prek, find related nf-tests
+#   snapshots -> run each related test with --update-snapshot (one job per test file)
+#   open-pr   -> commit everything and open/update the PR on <branch-prefix><group>
+
+on:
+  workflow_call:
+    inputs:
+      group:
+        description: "Group JSON from scripts/find_outdated_modules.py"
+        type: string
+        required: true
+      base:
+        type: string
+        default: "dev"
+      branch-prefix:
+        type: string
+        default: "modules-update/"
+      label:
+        type: string
+        default: "module-update"
+      bot-name:
+        type: string
+        default: "nf-module-updater"
+      bot-email:
+        type: string
+        default: "nf-module-updater@users.noreply.github.com"
+      changelog:
+        type: boolean
+        default: true
+      changelog-section:
+        type: string
+        default: "Changed"
+      update-snapshots:
+        type: boolean
+        default: true
+      nf-test-profile:
+        type: string
+        default: "docker"
+      nextflow-version:
+        description: "Empty: read the minimum version from manifest.nextflowVersion in nextflow.config"
+        type: string
+        default: ""
+      nf-core-version:
+        description: "Empty: read nf_core_version from .nf-core.yml (latest if missing)"
+        type: string
+        default: ""
+      nf-test-version:
+        type: string
+        default: "0.9.5"
+      updater-ref:
+        description: "Ref of nf-module-updater whose scripts and actions are used; keep it equal to the ref in `uses:`"
+        type: string
+        default: "v1"
+    secrets:
+      app-id:
+        required: false
+      app-private-key:
+        required: false
+      token:
+        description: "Used when no GitHub App is given; needs contents and pull-requests write"
+        required: false
+
+env:
+  NFT_WORKDIR: "~"
+  NXF_ANSI_LOG: false
+  UPDATER_REPO: genomic-medicine-sweden/nf-module-updater
+
+jobs:
+  update:
+    name: update
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.meta.outputs.name }}
+      nxf_version: ${{ steps.meta.outputs.nxf_version }}
+      changed: ${{ steps.patch.outputs.changed }}
+      tests: ${{ steps.tests.outputs.tests }}
+      snapshots: ${{ steps.tests.outputs.snapshots }}
+      base_sha: ${{ steps.meta.outputs.base_sha }}
+    env:
+      GROUP: ${{ inputs.group }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ inputs.base }}
+
+      - name: Read versions
+        id: meta
+        env:
+          NXF_INPUT: ${{ inputs.nextflow-version }}
+          NF_CORE_INPUT: ${{ inputs.nf-core-version }}
+        run: |
+          echo "name=$(jq -r .group <<< "$GROUP")" >> "$GITHUB_OUTPUT"
+          # Later jobs apply the patch to exactly this commit, even if the base branch moves meanwhile
+          echo "base_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          nxf="${NXF_INPUT:-$(grep -Po "nextflowVersion\s*=\s*['\"]!?>=\K[0-9.]+" nextflow.config || true)}"
+          echo "nxf_version=${nxf:-latest-stable}" >> "$GITHUB_OUTPUT"
+          nfc="${NF_CORE_INPUT:-$(grep -Po '^nf_core_version:\s*\K\S+' .nf-core.yml 2>/dev/null || true)}"
+          echo "nf_core_spec=${nfc:+==$nfc}" >> "$GITHUB_OUTPUT"
+
+      - uses: nf-core/setup-nextflow@b4ec1bc7c16a94435159de94a05253542fddf6ef # v3
+        with:
+          version: ${{ steps.meta.outputs.nxf_version }}
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: "3.14"
+
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+
+      - name: Install nf-core tools and prek
+        run: |
+          uv tool install "nf-core${{ steps.meta.outputs.nf_core_spec }}"
+          uv tool install prek
+
+      - uses: nf-core/setup-nf-test@4069fbbaabe94c08faba4ad261bfa88225ba133f # v2
+        with:
+          version: ${{ inputs.nf-test-version }}
+
+      - name: Update components
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          jq -c '.components[]' <<< "$GROUP" | while read -r component; do
+            type=$(jq -r .type <<< "$component")
+            name=$(jq -r .name <<< "$component")
+            remote=$(jq -r .git_remote <<< "$component")
+            branch=$(jq -r .branch <<< "$component")
+            echo "::group::Update ${type} ${name} from ${remote}"
+            if [ "$type" = "subworkflow" ]; then
+              nf-core -l update.log subworkflows --git-remote "$remote" --branch "$branch" \
+                update "$name" --no-preview --skip-deps < /dev/null
+            else
+              nf-core -l update.log modules --git-remote "$remote" --branch "$branch" \
+                update "$name" --no-preview < /dev/null
+            fi
+            echo "::endgroup::"
+          done
+          mv update.log "$RUNNER_TEMP/update.log"
+
+      # `modules update` already regenerates conf/containers_* (nf-core tools >= 4.2); this is a safety net
+      - name: Regenerate container configs
+        run: |
+          if nf-core pipelines containers --help > /dev/null 2>&1; then
+            nf-core pipelines containers create-configs
+          else
+            echo "nf-core $(nf-core --version) has no 'pipelines containers', skipping"
+          fi
+
+      - name: Run prek
+        if: hashFiles('.pre-commit-config.yaml') != ''
+        run: |
+          # The first run may fix files and exit non-zero; the second shows what is still failing.
+          prek run --all-files || prek run --all-files || echo "::warning::prek still reports problems, see the PR's lint check"
+
+      - name: Find related tests
+        id: tests
+        env:
+          UPDATE_SNAPSHOTS: ${{ inputs.update-snapshots }}
+        run: |
+          if [ "$UPDATE_SNAPSHOTS" != "true" ] || [ ! -f nf-test.config ]; then
+            echo "Not regenerating snapshots (update-snapshots=${UPDATE_SNAPSHOTS}, nf-test.config present: $([ -f nf-test.config ] && echo yes || echo no))"
+            echo "snapshots=false" >> "$GITHUB_OUTPUT"
+            echo "tests=[]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mapfile -t files < <(jq -r '.components[] | "\(.type)s/\(.org)/\(.name)/main.nf"' <<< "$GROUP")
+          # --follow-dependencies walks the include graph up to main.nf, so pipeline tests are included.
+          # Unlike --changed-since, this ignores nf-test.config triggers such as conf/**.
+          nf-test test --related-tests --follow-dependencies "${files[@]}" --dry-run | tee related.log
+          tests=$(grep -oP '^\s*•\s*\K\S+' related.log | sed "s#^${GITHUB_WORKSPACE}/##" | sort -u | jq -R . | jq -sc .)
+          rm related.log
+          echo "snapshots=true" >> "$GITHUB_OUTPUT"
+          echo "tests=${tests}" >> "$GITHUB_OUTPUT"
+
+      - name: Create patch
+        id: patch
+        run: |
+          rm -rf .nf-test
+          git add -A
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+          git diff --cached --binary > "$RUNNER_TEMP/update.patch"
+          git diff --cached --stat
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ steps.meta.outputs.name }}-update
+          path: |
+            ${{ runner.temp }}/update.patch
+            ${{ runner.temp }}/update.log
+
+  snapshots:
+    needs: update
+    if: needs.update.outputs.changed == 'true' && needs.update.outputs.tests != '[]'
+    name: "snapshots | ${{ matrix.test }}"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        test: ${{ fromJson(needs.update.outputs.tests) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.update.outputs.base_sha }}
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ env.UPDATER_REPO }}
+          ref: ${{ inputs.updater-ref }}
+          path: .module-updater
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.update.outputs.name }}-update
+          path: ${{ runner.temp }}/update
+
+      - name: Apply update
+        run: git apply --binary "$RUNNER_TEMP/update/update.patch"
+
+      - name: Clean up disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          android: true
+          dotnet: false
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: true
+
+      - name: Run nf-test with --update-snapshot
+        id: nftest
+        continue-on-error: true
+        uses: ./.module-updater/actions/run-nf-test
+        with:
+          test-file: ${{ matrix.test }}
+          profile: ${{ inputs.nf-test-profile }}
+          update-snapshot: "true"
+          nextflow-version: ${{ needs.update.outputs.nxf_version }}
+          nf-test-version: ${{ inputs.nf-test-version }}
+
+      - name: Collect snapshot and result
+        env:
+          TEST: ${{ matrix.test }}
+          OUTCOME: ${{ steps.nftest.outcome }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          status=$([ "$OUTCOME" = "success" ] && echo pass || echo fail)
+          jq -n --arg test "$TEST" --arg status "$status" '{test: $test, status: $status}' > "$RUNNER_TEMP/out/result.json"
+          if [ -f "${TEST}.snap" ]; then
+            tar czf "$RUNNER_TEMP/out/snap.tgz" "${TEST}.snap"
+          fi
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ${{ needs.update.outputs.name }}-snap-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/out
+
+  open-pr:
+    needs: [update, snapshots]
+    # Also open a PR when some snapshot jobs failed, so the failures are visible on it
+    if: always() && needs.update.result == 'success' && needs.update.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    env:
+      # Secrets can't be used in `if:`, so expose whether an App is configured through env
+      HAS_APP: ${{ secrets.app-id != '' }}
+      BRANCH: ${{ inputs.branch-prefix }}${{ needs.update.outputs.name }}
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1.12.0
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+
+      - name: Pick token
+        id: token
+        env:
+          TOKEN: ${{ steps.app-token.outputs.token || secrets.token }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Pass either the app-id/app-private-key secrets or a token secret"
+            exit 1
+          fi
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.update.outputs.base_sha }}
+          # Pushes made with the App token or PAT (not GITHUB_TOKEN) trigger CI on the PR
+          token: ${{ steps.token.outputs.token }}
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ env.UPDATER_REPO }}
+          ref: ${{ inputs.updater-ref }}
+          path: .module-updater
+
+      - name: Keep the updater out of the PR
+        run: echo ".module-updater/" >> .git/info/exclude
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.update.outputs.name }}-update
+          path: ${{ runner.temp }}/update
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ needs.update.outputs.name }}-snap-*
+          path: ${{ runner.temp }}/snapshots
+
+      - name: Apply update and snapshots
+        run: |
+          git apply --binary "$RUNNER_TEMP/update/update.patch"
+          shopt -s nullglob
+          for archive in "$RUNNER_TEMP"/snapshots/*/snap.tgz; do
+            tar xzf "$archive"
+          done
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: "3.14"
+
+      - name: Write PR body
+        id: body
+        env:
+          GROUP: ${{ inputs.group }}
+          TESTS: ${{ needs.update.outputs.tests }}
+          SNAPSHOTS: ${{ needs.update.outputs.snapshots }}
+          CHANGELOG: ${{ inputs.changelog }}
+          PROFILE: ${{ inputs.nf-test-profile }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          flags=()
+          [ "$SNAPSHOTS" = "true" ] || flags+=(--no-snapshots)
+          [ "$CHANGELOG" = "true" ] || flags+=(--no-changelog)
+          python .module-updater/scripts/module_update_pr_body.py \
+            --group "$GROUP" \
+            --tests "${TESTS:-[]}" \
+            --results-dir "$RUNNER_TEMP/snapshots" \
+            --update-log "$RUNNER_TEMP/update/update.log" \
+            --run-url "$RUN_URL" \
+            --profile "$PROFILE" \
+            --body-file "$RUNNER_TEMP/pr-body.md" \
+            "${flags[@]}"
+
+      # The open PR was checked when this run started, but a human may have pushed since
+      - name: Check that an open PR is still bot-only
+        id: guard
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          NAME: ${{ needs.update.outputs.name }}
+          BASE: ${{ inputs.base }}
+          PREFIX: ${{ inputs.branch-prefix }}
+          BOT_EMAIL: ${{ inputs.bot-email }}
+        run: |
+          if python .module-updater/scripts/find_outdated_modules.py \
+            --base "$BASE" --branch-prefix "$PREFIX" --bot-email "$BOT_EMAIL" --check-pr "$NAME"; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::The open PR for ${NAME} was changed by someone else during this run, leaving it as is"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create pull request
+        id: cpr
+        if: steps.guard.outputs.ok == 'true'
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7.0.11
+        with:
+          token: ${{ steps.token.outputs.token }}
+          base: ${{ inputs.base }}
+          branch: ${{ env.BRANCH }}
+          delete-branch: true
+          # find_outdated_modules.py only refreshes open PRs whose commits all use this identity
+          author: ${{ inputs.bot-name }} <${{ inputs.bot-email }}>
+          committer: ${{ inputs.bot-name }} <${{ inputs.bot-email }}>
+          commit-message: "Update ${{ needs.update.outputs.name }} modules"
+          title: ${{ steps.body.outputs.title }}
+          body-path: ${{ runner.temp }}/pr-body.md
+          draft: ${{ steps.body.outputs.draft }}
+          labels: ${{ inputs.label }}
+
+      # The PR number is only known once the PR exists, so the CHANGELOG line is a second commit.
+      # A refreshed PR is rebuilt from the base branch, so the line is added again then.
+      - name: Add CHANGELOG entry
+        if: inputs.changelog && steps.cpr.outputs.pull-request-number != '' && steps.cpr.outputs.pull-request-operation != 'closed'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+          ENTRY: ${{ steps.body.outputs.changelog }}
+          SECTION: ${{ inputs.changelog-section }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          BOT_NAME: ${{ inputs.bot-name }}
+          BOT_EMAIL: ${{ inputs.bot-email }}
+        run: |
+          git fetch origin "$BRANCH"
+          git checkout --force -B "$BRANCH" "origin/$BRANCH"
+          status=$(python .module-updater/scripts/add_changelog_entry.py \
+            --pr "$PR_NUMBER" --entry "$ENTRY" --repo-url "$REPO_URL" --section "$SECTION")
+          echo "CHANGELOG: $status"
+          if [ "$status" = "added" ]; then
+            git -c user.name="$BOT_NAME" -c user.email="$BOT_EMAIL" \
+              commit -m "Add CHANGELOG entry for #${PR_NUMBER}" -- CHANGELOG.md
+            git push origin "$BRANCH"
+          elif [ "$status" = "released" ] && [ "${{ steps.cpr.outputs.pull-request-operation }}" = "created" ]; then
+            gh pr comment "$PR_NUMBER" --body "The newest CHANGELOG section looks released, so no line was added. Please add one by hand: \`${ENTRY}\`"
+          fi
+
+      # create-pull-request only sets draft when it creates a PR, so set it explicitly on refreshes
+      - name: Set draft state
+        if: steps.cpr.outputs.pull-request-operation == 'updated'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+          DRAFT: ${{ steps.body.outputs.draft }}
+        run: |
+          if [ "$DRAFT" = "true" ]; then
+            gh pr ready --undo "$PR_NUMBER"
+          else
+            gh pr ready "$PR_NUMBER"
+          fi

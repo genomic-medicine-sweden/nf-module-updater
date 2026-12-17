@@ -1,0 +1,173 @@
+name: Update modules
+# Reusable workflow: find outdated modules/subworkflows in the calling pipeline's modules.json,
+# open (or refresh) one PR per tool via update-tool.yml, and close bot PRs that are no longer
+# needed. See README.md for a caller example.
+
+on:
+  workflow_call:
+    inputs:
+      base:
+        description: "Branch to update and open the PRs against"
+        type: string
+        default: "dev"
+      max-prs:
+        description: "Maximum number of tool PRs to open or refresh in one run"
+        type: number
+        default: 50
+      only-tool:
+        description: "Only update this group (e.g. csvtk, swf-<subworkflow>, or <org>-<tool> for non-nf-core repos)"
+        type: string
+        default: ""
+      branch-prefix:
+        type: string
+        default: "modules-update/"
+      label:
+        type: string
+        default: "module-update"
+      bot-name:
+        description: "Commit author/committer of bot commits"
+        type: string
+        default: "nf-module-updater"
+      bot-email:
+        description: "Bot PRs are only refreshed or closed if every commit uses this email"
+        type: string
+        default: "nf-module-updater@users.noreply.github.com"
+      changelog:
+        description: "Add a CHANGELOG.md line with the PR number"
+        type: boolean
+        default: true
+      changelog-section:
+        type: string
+        default: "Changed"
+      update-snapshots:
+        description: "Run related nf-test tests with --update-snapshot (skipped without nf-test.config)"
+        type: boolean
+        default: true
+      nf-test-profile:
+        type: string
+        default: "docker"
+      nextflow-version:
+        description: "Empty: manifest.nextflowVersion from nextflow.config"
+        type: string
+        default: ""
+      nf-core-version:
+        description: "Empty: nf_core_version from .nf-core.yml"
+        type: string
+        default: ""
+      nf-test-version:
+        type: string
+        default: "0.9.5"
+      max-parallel:
+        description: "Tools updated at the same time"
+        type: number
+        default: 2
+      updater-ref:
+        description: "Ref of nf-module-updater for its scripts; keep it equal to the ref in `uses:`"
+        type: string
+        default: "v1"
+    secrets:
+      app-id:
+        required: false
+      app-private-key:
+        required: false
+      token:
+        description: "Used when no GitHub App is given; needs contents and pull-requests write"
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  find-outdated:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+      stale: ${{ steps.find.outputs.stale }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ inputs.base }}
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: genomic-medicine-sweden/nf-module-updater
+          ref: ${{ inputs.updater-ref }}
+          path: .module-updater
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: "3.14"
+
+      - name: Find outdated components
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ inputs.base }}
+          MAX_PRS: ${{ inputs.max-prs }}
+          ONLY_TOOL: ${{ inputs.only-tool }}
+          PREFIX: ${{ inputs.branch-prefix }}
+          BOT_EMAIL: ${{ inputs.bot-email }}
+        run: |
+          python .module-updater/scripts/find_outdated_modules.py \
+            --base "$BASE" \
+            --max-prs "$MAX_PRS" \
+            --only-tool "$ONLY_TOOL" \
+            --branch-prefix "$PREFIX" \
+            --bot-email "$BOT_EMAIL"
+
+  update:
+    needs: find-outdated
+    if: needs.find-outdated.outputs.matrix != '' && needs.find-outdated.outputs.matrix != '[]'
+    name: ${{ matrix.group.group }}
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.max-parallel }}
+      matrix:
+        group: ${{ fromJson(needs.find-outdated.outputs.matrix) }}
+    uses: genomic-medicine-sweden/nf-module-updater/.github/workflows/update-tool.yml@v1
+    with:
+      group: ${{ toJson(matrix.group) }}
+      base: ${{ inputs.base }}
+      branch-prefix: ${{ inputs.branch-prefix }}
+      label: ${{ inputs.label }}
+      bot-name: ${{ inputs.bot-name }}
+      bot-email: ${{ inputs.bot-email }}
+      changelog: ${{ inputs.changelog }}
+      changelog-section: ${{ inputs.changelog-section }}
+      update-snapshots: ${{ inputs.update-snapshots }}
+      nf-test-profile: ${{ inputs.nf-test-profile }}
+      nextflow-version: ${{ inputs.nextflow-version }}
+      nf-core-version: ${{ inputs.nf-core-version }}
+      nf-test-version: ${{ inputs.nf-test-version }}
+      updater-ref: ${{ inputs.updater-ref }}
+    secrets:
+      app-id: ${{ secrets.app-id }}
+      app-private-key: ${{ secrets.app-private-key }}
+      token: ${{ secrets.token }}
+
+  # Bot-only PRs for tools that are no longer outdated, e.g. because they were updated by hand
+  close-stale:
+    needs: find-outdated
+    if: needs.find-outdated.outputs.stale != '' && needs.find-outdated.outputs.stale != '[]'
+    runs-on: ubuntu-latest
+    env:
+      HAS_APP: ${{ secrets.app-id != '' }}
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1.12.0
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+
+      - name: Close stale PRs
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.token }}
+          STALE: ${{ needs.find-outdated.outputs.stale }}
+        run: |
+          for pr in $(jq -r '.[]' <<< "$STALE"); do
+            gh pr close "$pr" --repo "$GITHUB_REPOSITORY" --delete-branch \
+              --comment "Closing: these components are no longer outdated on the base branch."
+          done
