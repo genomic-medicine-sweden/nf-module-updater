@@ -165,10 +165,10 @@ jobs:
             echo "tests=[]" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          files=$(jq -r '.components[] | "\(.type)s/\(.org)/\(.name)/main.nf"' <<< "$GROUP")
+          mapfile -t files < <(jq -r '.components[] | "\(.type)s/\(.org)/\(.name)/main.nf"' <<< "$GROUP")
           # --follow-dependencies walks the include graph up to main.nf, so pipeline tests are included.
           # Unlike --changed-since, this ignores nf-test.config triggers such as conf/**.
-          nf-test test --related-tests --follow-dependencies $files --dry-run | tee related.log
+          nf-test test --related-tests --follow-dependencies "${files[@]}" --dry-run | tee related.log
           tests=$(grep -oP '^\s*•\s*\K\S+' related.log | sed "s#^${GITHUB_WORKSPACE}/##" | sort -u | jq -R . | jq -sc .)
           rm related.log
           echo "snapshots=true" >> "$GITHUB_OUTPUT"
