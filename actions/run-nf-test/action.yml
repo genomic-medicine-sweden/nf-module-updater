@@ -1,0 +1,64 @@
+name: "Run one nf-test file"
+description: "Sets up Nextflow and nf-test and runs a single nf-test file, optionally with --update-snapshot"
+inputs:
+  test-file:
+    description: "nf-test file to run, relative to the pipeline root"
+    required: true
+  profile:
+    description: "Profile added to the nf-test.config profile (e.g. docker, singularity)"
+    required: false
+    default: "docker"
+  update-snapshot:
+    description: "Pass --update-snapshot instead of --ci"
+    required: false
+    default: "true"
+  nextflow-version:
+    description: "Nextflow version"
+    required: true
+  nf-test-version:
+    description: "nf-test version"
+    required: false
+    default: "0.9.5"
+runs:
+  using: "composite"
+  steps:
+    - uses: nf-core/setup-nextflow@b4ec1bc7c16a94435159de94a05253542fddf6ef # v3
+      with:
+        version: ${{ inputs.nextflow-version }}
+
+    - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+      with:
+        python-version: "3.14"
+
+    - uses: nf-core/setup-nf-test@4069fbbaabe94c08faba4ad261bfa88225ba133f # v2
+      with:
+        version: ${{ inputs.nf-test-version }}
+        install-pdiff: true
+
+    - name: Set up apptainer
+      if: contains(inputs.profile, 'singularity')
+      uses: eWaterCycle/setup-apptainer@4bb22c52d4f63406c49e94c804632975787312b3 # v2.0.0
+
+    - name: Run nf-test
+      shell: bash
+      env:
+        TEST_FILE: ${{ inputs.test-file }}
+        PROFILE: ${{ inputs.profile }}
+        UPDATE_SNAPSHOT: ${{ inputs.update-snapshot }}
+        NXF_ANSI_LOG: "false"
+      run: |
+        snapshot_flag="--ci"
+        if [ "$UPDATE_SNAPSHOT" = "true" ]; then snapshot_flag="--update-snapshot"; fi
+        run_nf_test() {
+          nf-test test "$TEST_FILE" --profile="+${PROFILE}" "$snapshot_flag" --verbose --tap=test.tap
+        }
+
+        set -o pipefail
+        if ! run_nf_test 2>&1 | tee nf-test.log; then
+          if grep -iqE "connection reset|Connection timed out|no space left on device|Can't stage file.*https://|file does not exist.*https://|Failed to pull singularity image|unexpected HTTP status: 5|context deadline exceeded" nf-test.log; then
+            echo "::warning::Transient network/disk failure detected — retrying once"
+            run_nf_test
+          else
+            exit 1
+          fi
+        fi
