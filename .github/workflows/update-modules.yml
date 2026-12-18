@@ -125,7 +125,9 @@ jobs:
       max-parallel: ${{ inputs.max-parallel }}
       matrix:
         group: ${{ fromJson(needs.find-outdated.outputs.matrix) }}
-    uses: genomic-medicine-sweden/nf-module-updater/.github/workflows/update-tool.yml@v1
+    # Pinned to a commit because this workflow gets the secrets. A workflow can't reference its own
+    # commit, so after changing update-tool.yml, bump this SHA in a follow-up commit (CI checks it).
+    uses: genomic-medicine-sweden/nf-module-updater/.github/workflows/update-tool.yml@749c8a10b286fdd10ca69844462b2a45d7e0f0c7 # v1.0.0
     with:
       group: ${{ toJson(matrix.group) }}
       base: ${{ inputs.base }}

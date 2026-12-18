@@ -19,8 +19,10 @@ jobs:
   update:
     # Don't run the schedule in forks
     if: github.event_name == 'workflow_dispatch' || github.repository == 'OWNER/PIPELINE'
-    uses: genomic-medicine-sweden/nf-module-updater/.github/workflows/update-modules.yml@v1
+    # Pin a commit SHA, not a tag: the secrets below are passed to this code. Use the same SHA in updater-ref.
+    uses: genomic-medicine-sweden/nf-module-updater/.github/workflows/update-modules.yml@<commit-sha> # vX.Y.Z
     with:
+      updater-ref: <commit-sha>
       base: dev
       max-prs: ${{ inputs.max-prs || 50 }}
       only-tool: ${{ inputs.only-tool }}

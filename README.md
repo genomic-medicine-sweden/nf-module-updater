@@ -25,7 +25,7 @@ It also manages its own PRs over time:
 ## Usage
 
 1. Create a GitHub App, or a fine-grained token, with **Contents: write** and **Pull requests: write** on the pipeline repository. Store it as repository secrets. PRs and pushes made with the default `GITHUB_TOKEN` don't trigger CI, which is why the bot needs its own credential.
-2. Copy [`examples/caller.yml`](examples/caller.yml) to `.github/workflows/update-modules.yml` in the pipeline, and adjust the repository name, branch and secrets.
+2. Copy [`examples/caller.yml`](examples/caller.yml) to `.github/workflows/update-modules.yml` in the pipeline, and adjust the repository name, branch and secrets. Pin `uses:` to a full commit SHA of a release, and set `updater-ref` to the same SHA. The secrets are passed to this code, and a tag can be moved.
 3. To try it, run it by hand once with `only-tool` set to one outdated tool.
 
 ## Inputs
@@ -46,7 +46,7 @@ It also manages its own PRs over time:
 | `nextflow-version`      | from `manifest.nextflowVersion` |                                                                                                                           |
 | `nf-core-version`       | from `.nf-core.yml`             |                                                                                                                           |
 | `nf-test-version`       | `0.9.5`                         |                                                                                                                           |
-| `updater-ref`           | `v1`                            | Must match the ref in `uses:`                                                                                             |
+| `updater-ref`           | `v1`                            | Must match the ref in `uses:` (the same commit SHA when pinned)                                                           |
 
 Secrets: `app-id` and `app-private-key`, or `token`.
 
@@ -58,4 +58,6 @@ actionlint                   # workflow lint
 python scripts/find_outdated_modules.py --dry-run --modules-json path/to/modules.json
 ```
 
-Releases: tag `vX.Y.Z` and move the `v1` tag. The reusable workflows call `update-tool.yml@v1` and check out `updater-ref`, so both have to point at the same release.
+`update-modules.yml` calls `update-tool.yml` at a pinned commit SHA, because a workflow can't reference its own commit. After a change to `update-tool.yml`, bump that SHA in a follow-up commit. Merge the change to `update-tool.yml` with a merge commit, or in its own PR, rather than squashing it together with the bump, so that the pinned commit stays on `main`. CI fails while the pinned `update-tool.yml` differs from the current one.
+
+Releases: tag `vX.Y.Z` on the merge commit and move the `v1` tag.
