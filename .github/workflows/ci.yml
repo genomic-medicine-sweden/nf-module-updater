@@ -22,6 +22,25 @@ jobs:
           pip install pytest
           pytest
 
+  pinned-update-tool:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 0
+
+      - name: Check that update-modules.yml calls the current update-tool.yml
+        run: |
+          sha=$(grep -oP 'update-tool\.yml@\K[0-9a-f]{40}' .github/workflows/update-modules.yml)
+          if [ -z "$sha" ]; then
+            echo "::error::update-modules.yml must call update-tool.yml at a full commit SHA"
+            exit 1
+          fi
+          if ! git diff --exit-code "$sha" HEAD -- .github/workflows/update-tool.yml; then
+            echo "::error::update-tool.yml differs from the pinned commit $sha; bump the SHA in update-modules.yml"
+            exit 1
+          fi
+
   actionlint:
     runs-on: ubuntu-latest
     steps:
